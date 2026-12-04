@@ -1,7 +1,8 @@
 package: ROOT
 description: CERN ROOT data analysis framework (SHiP built with Pythia8/TPythia8)
-version: "v6.38.00"
-tag: "v6-38-00"
+# v6.40.02, as shipdist. lcg.bits' root.sh with Pythia8 on and the CMake 4.4 fix below.
+version: "v6.40.02"
+tag: "v6-40-02"
 source: https://github.com/root-project/root.git
 mem_per_job: 1500
 requires:
@@ -18,7 +19,7 @@ requires:
   - zlib
   - libxml2
   - "vdt:(?!osx)"
-  - "unuran:osx"
+  - unuran
   - xz
   - cfitsio
   - jsonmcpp
@@ -26,11 +27,20 @@ requires:
   - protobuf
   - jpeg
   - tiff
+  - "giflib:(?!osx)"
+  - "lz4:(?!osx)"
+  - "pcre2:(?!osx)"
+  - "xxHash:(?!osx)"
+  - "zstd:(?!osx)"
+  - "ftgl:(?!osx)"
   - pythia8
 build_requires:
   - bits-recipe-tools
   - "GCC-Toolchain:(?!osx)"
 license: LGPL-2.1-or-later
+references:
+  - cpe:2.3:a:cern:root:%(version)s
+  - cpe:2.3:a:root:root:%(version)s
 env:
   ROOTSYS: "$ROOT_ROOT"
 prepend_path:
@@ -47,6 +57,8 @@ MODULE_OPTIONS="--bin --lib --cmake --pylib"
 ##############################
 function Prepare() {
   rsync -av --delete --exclude '**/.git' --delete-excluded --exclude '/build/' "${SOURCEDIR}/" ./
+  # CMake 4.4 rejects this unquoted list expansion; quoted upstream in v6.40.04 (PR 22790).
+  perl -i -pe 's{\(NOT \$\{\$\{var\}\} STREQUAL ""\)}{(NOT "\${\${var}}" STREQUAL "")}' CMakeLists.txt
 
   _cling_cm="interpreter/cling/lib/Interpreter/CMakeLists.txt"
   if bits_is_macos && [ -f "${_cling_cm}" ] \
@@ -58,45 +70,14 @@ function Configure() {
   # Default ROOT_TESTING to OFF unless set externally
   ROOT_TESTING=${ROOT_TESTING:-OFF}
 
-  # Pick the C++ standard ROOT is compiled with, from the compiler's capability.
-  #
-  # ROOT >= 6.38 requires C++17 or newer: cmake/modules/CheckCompiler.cmake aborts
-  # on 11/14 ("Unsupported C++ standard"). The wider LCG release defaults still
-  # pin -std=c++11 in CXXFLAGS for other packages, so we must NOT blindly inherit
-  # that here — that is exactly what failed the ROOT configure. Deciding this in
-  # the ROOT recipe (rather than the shared defaults) rebuilds ROOT alone, not the
-  # whole stack.
-  #
-  # Detect the same compiler this recipe will use below (Darwin -> clang++, else
-  # c++) and its major version, then choose the highest ROOT-supported standard
-  # the compiler handles well, preferring ROOT's default of C++20.
-  case $(uname) in
-    Darwin) _cxx_probe=clang++ ;;
-    *)      _cxx_probe=c++ ;;
-  esac
-  _cxx_name="$("$_cxx_probe" --version 2>/dev/null | head -1)"
-  _cxx_major="$("$_cxx_probe" -dumpversion 2>/dev/null | cut -d. -f1)"
-  [[ "$_cxx_major" =~ ^[0-9]+$ ]] || _cxx_major=0
-
-  # Highest standard the compiler supports well, within ROOT's supported set.
-  # Unknown/old compiler falls back to 17, which ROOT still accepts.
-  case "$_cxx_name" in
-    *clang*) _cxx_max=17; [[ $_cxx_major -ge 14 ]] && _cxx_max=20; [[ $_cxx_major -ge 17 ]] && _cxx_max=23 ;;
-    *)       _cxx_max=17; [[ $_cxx_major -ge 11 ]] && _cxx_max=20; [[ $_cxx_major -ge 13 ]] && _cxx_max=23 ;;
-  esac
-
-  # ROOT's preferred default is C++20 (podio etc.), capped by the compiler.
+  # Default to C++20 (podio etc. need it) but honour an explicit -std=c++NN in
+  # CXXFLAGS so stacks that pin an older standard are not silently upgraded.
   CMAKE_CXX_STANDARD=20
-  [[ $_cxx_max -lt 20 ]] && CMAKE_CXX_STANDARD=$_cxx_max
-
-  # Honour an explicit -std=c++NN in CXXFLAGS only when ROOT supports it (>=17)
-  # and the compiler does; an older stack-wide c++11/14 pin is ignored so it can
-  # no longer break the ROOT build.
-  for _std in 17 20 23; do
-    [[ "$CXXFLAGS" == *"-std=c++${_std}"* && $_std -le $_cxx_max ]] && CMAKE_CXX_STANDARD=$_std
-  done
-  echo "ROOT: building with C++${CMAKE_CXX_STANDARD} (compiler: ${_cxx_name:-unknown}, max C++${_cxx_max})"
-  unset _cxx_probe _cxx_name _cxx_major _cxx_max _std
+  [[ "$CXXFLAGS" == *'-std=c++11'* ]] && CMAKE_CXX_STANDARD=11 || true
+  [[ "$CXXFLAGS" == *'-std=c++14'* ]] && CMAKE_CXX_STANDARD=14 || true
+  [[ "$CXXFLAGS" == *'-std=c++17'* ]] && CMAKE_CXX_STANDARD=17 || true
+  [[ "$CXXFLAGS" == *'-std=c++20'* ]] && CMAKE_CXX_STANDARD=20 || true
+  [[ "$CXXFLAGS" == *'-std=c++23'* ]] && CMAKE_CXX_STANDARD=23 || true
 
   # Version-gated cmake flags (strip leading 'v' from PKGVERSION for sorting)
   _root_ver="${PKGVERSION#v}"
@@ -119,16 +100,17 @@ function Configure() {
     _vdt_lib=$(find "${VDT_ROOT}/lib" "${VDT_ROOT}/lib64" \( -name 'libvdt.so' -o -name 'libvdt.dylib' \) -print -quit 2>/dev/null)
   fi
 
-  # Platform and compiler settings — use system cc/c++ on Linux, Xcode clang on macOS.
+  # Compiler: honor the axis's $CC/$CXX (the clang axis sets them to clang/clang++
+  # on Linux too), falling back to cc/c++. Avoids assuming Linux == gcc.
   ENABLE_COCOA=""
-  COMPILER_CC=cc
-  COMPILER_CXX=c++
+  COMPILER_CC="${CC:-cc}"
+  COMPILER_CXX="${CXX:-c++}"
   case $(uname) in
     Darwin)
       # Native Cocoa GUI backend, X11 off, so ROOT doesn't need XQuartz on macOS.
       ENABLE_COCOA="-Dcocoa=ON -Dx11=OFF"
-      COMPILER_CXX=clang++
-      COMPILER_CC=clang
+      COMPILER_CC="${CC:-clang}"
+      COMPILER_CXX="${CXX:-clang++}"
       [[ ! $GSL_ROOT ]] && GSL_ROOT=$(brew --prefix gsl 2>/dev/null) || true
       [[ ! $LIBPNG_ROOT ]] && LIBPNG_ROOT=$(brew --prefix libpng 2>/dev/null) || true
       [[ ! $OPENSSL_ROOT ]] && OPENSSL_ROOT=$(brew --prefix openssl@3 2>/dev/null) || true
@@ -154,15 +136,19 @@ function Configure() {
     unset _pyver _rv _sp
   fi
 
-  # < 6.40: use builtin copies. >= 6.40 on Linux: switch to external packages +
-  # curl (provided by the LCG stack). >= 6.40 on macOS: those externals aren't
-  # all available and fail-on-missing turns a miss into a fatal error, so keep
-  # ROOT's bundled copies — except unuran, which is an external bits dep here.
+  # <6.40: builtin copies. >=6.40 Linux: external packages + curl from the LCG stack.
+  # >=6.40 macOS: those externals aren't all available (fail-on-missing is fatal), so keep
+  # ROOT's bundled copies -- except unuran, an external bits dep here.
   if _ver_ge "$_root_ver" "6.40.00"; then
     if [[ "$(uname)" == Darwin ]]; then
       _builtin_flags="-Dbuiltin_ftgl=ON -Dbuiltin_gif=ON -Dbuiltin_glew=ON -Dbuiltin_lz4=ON -Dbuiltin_pcre=ON -Dbuiltin_unuran=OFF -Dbuiltin_xxhash=ON -Dbuiltin_zstd=ON -Dcurl=ON"
     else
-      _builtin_flags="-Dbuiltin_ftgl=OFF -Dbuiltin_gif=OFF -Dbuiltin_glew=OFF -Dbuiltin_lz4=OFF -Dbuiltin_pcre=OFF -Dbuiltin_unuran=OFF -Dbuiltin_xxhash=OFF -Dbuiltin_zstd=OFF -Dcurl=ON"
+      _builtin_flags="-Dbuiltin_ftgl=OFF -Dbuiltin_gif=OFF -Dbuiltin_glew=ON -Dbuiltin_lz4=OFF -Dbuiltin_pcre=OFF -Dbuiltin_unuran=OFF -Dbuiltin_xxhash=OFF -Dbuiltin_zstd=OFF -Dcurl=ON"
+    fi
+    _builtin_flags+=" -Dbuiltin_openui5=ON -Dbuiltin_civetweb=ON"
+    # ROOT >= 6.41 refuses http/webgui without these web bundles (downloaded at build time).
+    if _ver_ge "$_root_ver" "6.41.00"; then
+      _builtin_flags+=" -Dbuiltin_jsroot=ON -Dbuiltin_mathjax=ON"
     fi
   else
     _builtin_flags="-Dbuiltin_ftgl=ON -Dbuiltin_gif=ON -Dbuiltin_glew=ON -Dbuiltin_lz4=ON -Dbuiltin_pcre=ON -Dbuiltin_unuran=ON -Dbuiltin_xxhash=ON -Dbuiltin_zstd=ON"
@@ -259,7 +245,7 @@ function Configure() {
     -Dopengl=ON                                                             \
     -Dpgsql=OFF                                                             \
     -Dpyroot=ON                                                             \
-    ${PYTHIA8_ROOT:+-Dpythia8=ON -DPYTHIA8_DIR="$PYTHIA8_ROOT"}             \
+    -Dpythia8=ON -DPYTHIA8_DIR="$PYTHIA8_ROOT"                              \
     -Dr=OFF                                                                 \
     -Dreflex=ON                                                             \
     -Droofit=ON                                                             \
@@ -295,12 +281,20 @@ function PostInstall() {
 # Specify additional plugin search paths via the environment variable ROOT_PLUGIN_PATH.
 # Plugins in $ROOT_PLUGIN_PATH have priority.
 Unix.*.Root.PluginPath: $(ROOT_PLUGIN_PATH):$(ROOTSYS)/etc/plugins:
-Unix.*.Root.DynamicPath: .:$(ROOT_DYN_PATH):
 EOF
+  # ROOT finds its own libraries without the modulefile. On Linux it also searches
+  # LD_LIBRARY_PATH; macOS strips DYLD_LIBRARY_PATH, so there the modulefile's
+  # ROOT_DYN_PATH is searched first.
+  _dyn=""
+  if [[ "$(uname)" == Darwin ]]; then _dyn='$(ROOT_DYN_PATH):'; fi
+  echo "Unix.*.Root.DynamicPath: .:$_dyn$INSTALLROOT/lib:" >> system.rootrc.0
   mv system.rootrc.0 "$INSTALLROOT/etc/system.rootrc"
 
-  # Make some CMake files used by other projects relocatable
-  sed -i.deleteme -e "s!$BUILDDIR!$INSTALLROOT!g" $(find "$INSTALLROOT" -name '*.cmake') || true
+  # Make some CMake files used by other projects relocatable; root-config and
+  # RConfigOptions.h record the build tree too (srcdir, LLVM/clang include dirs).
+  sed -i.deleteme -e "s!$BUILDDIR!$INSTALLROOT!g" $(find "$INSTALLROOT" -name '*.cmake') \
+    "$INSTALLROOT/bin/root-config" "$INSTALLROOT/include/RConfigOptions.h" || true
+  find "$INSTALLROOT" -name '*.deleteme' -delete   # drop sed backups (don't ship them)
 
   rm -vf "$INSTALLROOT/LICENSE"
 
