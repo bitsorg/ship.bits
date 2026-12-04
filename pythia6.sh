@@ -1,8 +1,8 @@
 package: pythia6
-description: Pythia 6 with the ROOT/TPythia6 interface glue (SHiP/SND-LHC sources)
+description: Pythia 6 with the ROOT/TPythia6 interface glue (SHiP sources)
 version: "%(tag_basename)s"
-tag: "v6.4.28-snd"
-source: https://github.com/SND-LHC/pythia6
+tag: "v6.4.28-ship1"
+source: https://github.com/ShipSoft/pythia6
 
 build_requires:
   - CMake
