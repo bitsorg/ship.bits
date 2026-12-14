@@ -5,6 +5,7 @@ requires:
   - FairShip
 build_requires:
   - bits-recipe-tools
+  - "GCC-Toolchain:(?!osx)"   # the stack's libstdc++, also when the packages it tests are reused
   - CMake
 license: LGPL-3.0-or-later
 ---
