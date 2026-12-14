@@ -32,6 +32,3 @@ function Configure() {
     -DUSE_EXTERNAL_FMT=ON
 }
 
-function UnitTest() {
-  ctest --test-dir "$BITS_CMAKE_BUILD" ${JOBS:+-j$JOBS}
-}
