@@ -22,6 +22,11 @@ function Prepare() { true; }   # no sources: the stack it tests is its requireme
 # with any package of the stack, so it is tested again whenever one does.
 function UnitTest() {
   [ -n "${BITS_RUN_TESTS:-}" ] || return 0
+  # FairRoot's, FairLogger's and ROOTEGPythia6's headers reach ROOT_INCLUDE_PATH only in
+  # their modulefiles (--root-inc), not in the build environment the test runs in.
+  local d; for d in "${FAIRROOT_ROOT:-}" "${FAIRLOGGER_ROOT:-}" "${ROOTEGPYTHIA6_ROOT:-}"; do
+    if [ -n "$d" ]; then export ROOT_INCLUDE_PATH="$d/include${ROOT_INCLUDE_PATH:+:$ROOT_INCLUDE_PATH}"; fi
+  done
   mkdir -p stack && cat > stack/CMakeLists.txt << 'STACK' &&
 cmake_minimum_required(VERSION 3.16)
 project(ShipStackTest NONE)
